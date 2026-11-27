@@ -1,0 +1,10 @@
+streamlit>=1.40
+transformers>=4.40
+sentence-transformers>=2.7
+sentencepiece
+protobuf
+requests
+pandas
+SQLAlchemy>=2.0
+psycopg2-binary
+# torch is installed separately (CPU build) - see Dockerfile / README
