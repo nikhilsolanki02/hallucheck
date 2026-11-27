@@ -72,9 +72,9 @@ STOP_WORDS = {
 }
 WIKI_API = "https://en.wikipedia.org/w/api.php"
 HEADERS = {"User-Agent": "AI-Hallucination-Detection/3.0 (college-project; Gautam Buddha University)"}
-MAX_CLAIMS = 8
+MAX_CLAIMS = 12
 MAX_ARTICLE_CHARS = 80_000
-PER_ARTICLE_PREFILTER = 25
+PER_ARTICLE_PREFILTER = 60
 IST = pd.Timedelta(hours=5, minutes=30)  # database stores UTC; screens show Indian time
 
 
@@ -175,7 +175,7 @@ with st.sidebar:
                        help="Winning label must beat the opposite label by this much.")
     max_articles = st.slider("Wikipedia articles per claim", 1, 5, 4)
     top_k = st.slider("Evidence sentences per claim", 3, 15, 8)
-    st.caption("Higher values = more thorough but slower.")
+    st.caption("Higher values = more thorough but slower. The displayed NLI score is not a calibrated probability of factual correctness.")
     st.divider()
     st.markdown("**Limitations**\n\n"
                 "- Only English Wikipedia is used as the knowledge source.\n"
@@ -426,10 +426,16 @@ def fetch_candidates(wiki, claim, max_articles):
             if sentence in seen:
                 continue
             lex = lexical_score(claim_kw, claim_nums, sentence)
-            if lex > 0:
-                lead = pos < 5  # first sentences of an article hold the core facts
-                scored.append({"sentence": sentence, "source": title, "lex": lex,
-                               "bonus": 0.1 if lead else 0.0, "score": lex + (0.1 if lead else 0.0)})
+            # Do not discard every zero-keyword sentence here. A relevant paraphrase can
+            # use different wording; the semantic ranker gets a chance to recover it.
+            lead = pos < 3  # article lead paragraphs often contain the central fact
+            entity_terms = {e.lower() for e in get_entities(claim) if not e.isdigit()}
+            sent_lower = sentence.lower()
+            entity_hits = sum(1 for entity in entity_terms if entity in sent_lower)
+            entity_bonus = min(0.20, 0.10 * entity_hits)
+            scored.append({"sentence": sentence, "source": title, "lex": lex,
+                           "bonus": (0.08 if lead else 0.0) + entity_bonus,
+                           "score": lex + (0.08 if lead else 0.0) + entity_bonus})
         scored.sort(key=lambda c: c["score"], reverse=True)
         for c in scored[:PER_ARTICLE_PREFILTER]:
             seen.add(c["sentence"])
@@ -459,12 +465,35 @@ def premise_with_context(c):
     return f"{c['source']}: {c['sentence']}"
 
 
-def decide(scores, threshold, margin):
-    """Pick the final verdict. Returns (verdict, decision_score, index_of_deciding_evidence)."""
-    i_ent = max(range(len(scores)), key=lambda i: scores[i]["entailment"])
-    i_con = max(range(len(scores)), key=lambda i: scores[i]["contradiction"])
-    ent, con = scores[i_ent]["entailment"], scores[i_con]["contradiction"]
+def decide(scores, threshold, margin, relevance=None):
+    """Aggregate NLI over the most relevant evidence instead of letting any unrelated
+    sentence dominate. Returns (verdict, decision_score, index_of_deciding_evidence).
 
+    `decision_score` is an NLI model score, NOT calibrated factual confidence.
+    """
+    if not scores:
+        return "UNCERTAIN", 0.0, 0
+
+    if relevance is None:
+        relevance = [1.0] * len(scores)
+    # Ignore weakly related evidence. Keep a small floor so ties remain deterministic.
+    order = sorted(range(len(scores)), key=lambda i: relevance[i], reverse=True)
+    selected = [i for i in order[:min(4, len(order))] if relevance[i] >= 0.12]
+    if not selected:
+        best = order[0]
+        return "UNCERTAIN", max(scores[best]["entailment"], scores[best]["contradiction"]), best
+
+    weights = [max(0.05, float(relevance[i])) for i in selected]
+    total = sum(weights)
+    ent = sum(scores[i]["entailment"] * w for i, w in zip(selected, weights)) / total
+    con = sum(scores[i]["contradiction"] * w for i, w in zip(selected, weights)) / total
+    i_ent = max(selected, key=lambda i: scores[i]["entailment"] * max(0.05, relevance[i]))
+    i_con = max(selected, key=lambda i: scores[i]["contradiction"] * max(0.05, relevance[i]))
+
+    # Require at least one reasonably relevant supporting/contradicting passage.
+    best_relevance = max(relevance[i] for i in selected)
+    if best_relevance < 0.18:
+        return "UNCERTAIN", max(ent, con), (i_ent if ent >= con else i_con)
     if ent >= threshold and ent - con >= margin:
         return "SUPPORTED", ent, i_ent
     if con >= threshold and con - ent >= margin:
@@ -491,7 +520,8 @@ def build_result(original, used, fetched, model_name, threshold, margin, top_k):
 
     premises = tuple(premise_with_context(c) for c in candidates)
     scores = run_nli(premises, used, model_name)
-    verdict, conf, idx = decide(scores, threshold, margin)
+    relevance = [max(0.0, min(1.0, c["score"])) for c in candidates]
+    verdict, conf, idx = decide(scores, threshold, margin, relevance)
 
     table = pd.DataFrame({
         "Evidence": [c["sentence"] for c in candidates],
@@ -564,7 +594,7 @@ def render_result(res, number):
             return
         c1, c2, c3 = st.columns(3)
         c1.metric("NLI Classification", res["verdict"].title())
-        c2.metric("Decision Score", f"{res['confidence'] * 100:.1f}%")
+        c2.metric("NLI Decision Score", f"{res['confidence'] * 100:.1f}%", help="Model score over selected evidence; not a calibrated probability that the claim is true.")
         c3.metric("Articles Searched", len(res["articles"]))
 
         st.markdown("**📚 Key Evidence**")
@@ -579,6 +609,7 @@ def render_result(res, number):
         with st.expander("🔬 See all evidence sentences and their scores"):
             st.dataframe(res["table"], hide_index=True, **FIT)
             st.caption("Articles searched: " + ", ".join(res["articles"]))
+            st.caption("Verdicts are evidence-based estimates. Uncertain means the retrieved evidence was insufficient or inconclusive.")
 
 
 def render_summary(results):
